@@ -54,6 +54,9 @@ From a terminal:
 ./program_radios.py --selftest                # check a list without a radio
 ```
 
+For a shared simplex plan, use **Go Secure** (its own window) instead of
+programming the list as-is. See below.
+
 To restore a radio's old setup, open its file from `backups/` in CHIRP and
 upload it.
 
@@ -105,6 +108,48 @@ Files go to `out/<list name>/`:
   double-sided (flip on long edge), then cut on the dashed lines.
 - `quickstart-quarter.pdf`: one 4.25 × 5.5 in card.
 - `radio-guide.html`: a web page with filterable, searchable channels.
+
+## Go Secure
+
+Go Secure is for a group that expects someone to interfere with the usual
+simplex channels. It keeps every repeater in the selected list and replaces
+everything else.
+
+Press **Go Secure** for its own window. Enter a seed, or press **New seed**.
+The same seed and the same repeater list always produce the same channels, so
+each radio can be programmed to match, including later. **Printable card**
+writes a one-page letter card: the seed, the repeater block, and the simplex
+channels in keypad order.
+
+The plan is 32 simplex channels. That is enough to leave a jammed channel,
+and it fits on the card. Repeater inputs and outputs take most of 2 m and
+the top 10 MHz of 70 cm in the Northern California band plan, so 2 of the
+32 channels are on 2 m and 30 are on 70 cm. Frequencies are a 5 kHz grid
+across the rest of both bands, spread across each band, not the published
+simplex list.
+Simplex channels are wide FM, high power, no tone, and no offset. Listen
+before you transmit. The grid includes CW, digital, weak-signal, satellite,
+and link frequencies. An amateur license is required to transmit.
+
+This mode is Northern California only. Repeater segments come from the
+[NARCC](https://www.narcc.org/Rptr_Lists/Bandplan.html) charts still posted
+there: 2 m (2008-01-07) and 70 cm (2007-05-07).
+
+From a terminal, without a radio:
+
+```
+./program_radios.py --go-secure --seed cedar-lamp-north
+```
+
+Add `--cli` to program a radio with that plan. Add `--listen-only` to block
+transmit, including on the repeaters. The card and CSV go to
+`out/go-secure/<seed>/`.
+
+Check the plan without CHIRP or a radio:
+
+```
+python3 test_go_secure.py
+```
 
 ## Transmitting: what's legal
 

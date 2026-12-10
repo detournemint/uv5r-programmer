@@ -10,6 +10,8 @@ Pick a channel list from lists/ (CHIRP CSV format), then for each radio:
 Run with no arguments for the window, or:
   program_radios.py --cli [--list FILE] [--port PORT] [--listen-only]
   program_radios.py --selftest [--list FILE]   check a list without a radio
+  program_radios.py --go-secure --seed TEXT    write a Go Secure plan
+  program_radios.py --go-secure --cli --seed TEXT   program that plan
 """
 import argparse
 import datetime
@@ -46,6 +48,8 @@ _use_chirp_python()
 import serial  # noqa: E402
 from chirp import chirp_common, directory, errors, import_logic, memmap
 from chirp.drivers import generic_csv, uv5r
+
+import go_secure  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIST_DIR = os.path.join(HERE, "lists")
@@ -290,6 +294,239 @@ def open_file(path):
         webbrowser.open("file://" + os.path.abspath(path))
 
 
+# ---------------------------------------------------------------- Go Secure
+
+def open_secure_window(parent, port_var, list_getter, state):
+    """Its own window: one seed, one plan, then program each radio to match."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    existing = getattr(open_secure_window, "win", None)
+    if existing is not None:
+        try:
+            if existing.winfo_exists():
+                existing.lift()
+                existing.focus_force()
+                return
+        except tk.TclError:
+            pass
+
+    win = tk.Toplevel(parent)
+    win.title("Go Secure")
+    win.geometry("680x760")
+    win.minsize(520, 560)
+    open_secure_window.win = win
+
+    events = queue.Queue()
+    holder = {"plan": None}
+
+    top = ttk.Frame(win, padding=12)
+    top.pack(fill="x")
+    ttk.Label(top, text="Cable port:").pack(side="left")
+    port_box = ttk.Combobox(top, textvariable=port_var, values=find_ports(),
+                            width=16)
+    port_box.pack(side="left", padx=6)
+    ttk.Button(top, text="Refresh",
+               command=lambda: port_box.configure(values=find_ports())
+               ).pack(side="left")
+
+    note = tk.Label(
+        win, justify="left", anchor="w", wraplength=640, font=("Sans", 12),
+        text="One shared plan for the group. Repeater channels in the "
+             "selected list stay. Everything else is replaced. " +
+             go_secure.LISTEN_NOTE)
+    note.pack(fill="x", padx=12, pady=(0, 8))
+
+    seed_row = ttk.Frame(win, padding=(12, 0))
+    seed_row.pack(fill="x")
+    ttk.Label(seed_row, text="Seed:").pack(side="left")
+    seed_var = tk.StringVar()
+    seed_entry = ttk.Entry(seed_row, textvariable=seed_var, width=36,
+                           font=("Monospace", 14))
+    seed_entry.pack(side="left", padx=6, fill="x", expand=True)
+
+    def put_new_seed():
+        seed_var.set(go_secure.new_seed())
+        seed_entry.selection_range(0, "end")
+        seed_entry.focus_set()
+
+    ttk.Button(seed_row, text="New seed", command=put_new_seed).pack(side="left")
+
+    status_lbl = tk.Label(win, text="", font=("Sans", 12), wraplength=640,
+                          justify="left", anchor="w")
+    status_lbl.pack(fill="x", padx=12, pady=(8, 4))
+
+    def rewrap(_event=None):
+        width = max(240, win.winfo_width() - 36)
+        note.configure(wraplength=width)
+        status_lbl.configure(wraplength=width)
+
+    win.bind("<Configure>", rewrap)
+
+    preview_wrap = ttk.Frame(win)
+    preview_wrap.pack(fill="both", expand=True, padx=12)
+    preview = tk.Text(preview_wrap, height=16, font=("Monospace", 12),
+                      state="disabled", takefocus=0, wrap="none")
+    preview_scroll = ttk.Scrollbar(preview_wrap, command=preview.yview)
+    preview.configure(yscrollcommand=preview_scroll.set)
+    preview_scroll.pack(side="right", fill="y")
+    preview.pack(side="left", fill="both", expand=True)
+
+    listen_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        win, variable=listen_var,
+        text="Listen-only radio (also blocks transmit on the repeaters)"
+    ).pack(anchor="w", padx=12, pady=(8, 0))
+
+    btn = tk.Button(win, text="PROGRAM GO SECURE", font=("Sans", 18, "bold"),
+                    bg="#1b3a4b", fg="white", activebackground="#245066",
+                    activeforeground="white", height=2)
+    btn.pack(fill="x", padx=12, pady=8)
+
+    bar = ttk.Progressbar(win, maximum=1.0)
+    bar.pack(fill="x", padx=12)
+
+    card_btn = tk.Button(win, text="Printable card", font=("Sans", 14))
+    card_btn.pack(anchor="w", padx=12, pady=(8, 0))
+
+    logbox = tk.Text(win, height=6, font=("Monospace", 11), state="disabled",
+                     takefocus=0)
+    logbox.pack(fill="x", padx=12, pady=12)
+
+    def log(msg):
+        events.put(("log", msg))
+
+    def show_preview(text):
+        preview.configure(state="normal")
+        preview.delete("1.0", "end")
+        preview.insert("end", text)
+        preview.configure(state="disabled")
+
+    def refresh(*_):
+        if state["busy"]:
+            return
+        try:
+            plan = go_secure.build_plan(seed_var.get(), list_getter())
+        except Exception as e:
+            holder["plan"] = None
+            show_preview(str(e))
+            status_lbl.configure(text=str(e), fg="#c62828")
+            return
+        holder["plan"] = plan
+        show_preview(go_secure.describe(plan))
+        status_lbl.configure(text=go_secure.summary(plan), fg="#111")
+
+    open_secure_window.refresh = refresh
+
+    def set_busy(busy):
+        state["busy"] = busy
+        if busy:
+            btn.configure(state="disabled", bg="#757575", text="WORKING...")
+            card_btn.configure(state="disabled")
+            status_lbl.configure(text="Programming... don't touch the radio.",
+                                 fg="#111")
+            bar["value"] = 0
+        else:
+            btn.configure(state="normal", bg="#1b3a4b",
+                          text="PROGRAM GO SECURE")
+            card_btn.configure(state="normal")
+
+    def worker(port, csv_path, listen_only):
+        try:
+            program_one(port, log, lambda frac: events.put(("progress", frac)),
+                        csv_path, listen_only=listen_only)
+            events.put(("ok", None))
+        except Exception as e:
+            events.put(("fail", friendly(e)))
+
+    def start():
+        if state["busy"]:
+            status_lbl.configure(text="Already programming a radio.",
+                                 fg="#c62828")
+            return
+        refresh()
+        plan = holder["plan"]
+        if plan is None:
+            return
+        try:
+            csv_path = go_secure.export_csv(plan)
+        except Exception as e:
+            status_lbl.configure(text="Couldn't write the plan: %s" % e,
+                                 fg="#c62828")
+            return
+        set_busy(True)
+        log("Plan saved. Seed: %s" % plan.seed)
+        threading.Thread(target=worker,
+                         args=(port_var.get(), csv_path, listen_var.get()),
+                         daemon=True).start()
+
+    def print_card():
+        if state["busy"]:
+            return
+        refresh()
+        plan = holder["plan"]
+        if plan is None:
+            return
+
+        def work():
+            try:
+                log("Building card for seed %s..." % plan.seed)
+                _csv, files = go_secure.export(plan)
+                target = files[0]
+                if target.endswith(".html"):
+                    log("No Chrome or Chromium found, opening the printable "
+                        "HTML instead of a PDF")
+                open_file(target)
+                log("Opened " + os.path.relpath(target, HERE))
+            except Exception as e:
+                log("Couldn't build the card: %s" % e)
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_ok():
+        state["bump_count"]()
+        status_lbl.configure(
+            text="Success! Unplug it, plug in the next radio, and press "
+                 "the button. Seed: %s" % holder["plan"].seed,
+            fg="#1b5e20")
+        win.bell()
+        set_busy(False)
+
+    def finish_fail(val):
+        status_lbl.configure(text="FAILED: " + val, fg="#c62828")
+        log("FAILED: " + val.splitlines()[0])
+        set_busy(False)
+
+    def pump():
+        if not win.winfo_exists():
+            return
+        while not events.empty():
+            kind, val = events.get()
+            if kind == "log":
+                logbox.configure(state="normal")
+                logbox.insert("end", val + "\n")
+                logbox.see("end")
+                logbox.configure(state="disabled")
+            elif kind == "progress":
+                bar["value"] = val
+            elif kind == "ok":
+                finish_ok()
+            elif kind == "fail":
+                finish_fail(val)
+        win.after(100, pump)
+
+    def on_close():
+        open_secure_window.refresh = None
+        open_secure_window.win = None
+        win.destroy()
+
+    btn.configure(command=start)
+    card_btn.configure(command=print_card)
+    seed_var.trace_add("write", refresh)
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    put_new_seed()
+    pump()
+
+
 # ---------------------------------------------------------------- GUI
 
 def run_gui():
@@ -298,8 +535,8 @@ def run_gui():
 
     root = tk.Tk()
     root.title("UV-5R Programmer")
-    root.geometry("600x600")
-    root.minsize(420, 400)
+    root.geometry("640x680")
+    root.minsize(420, 480)
 
     events = queue.Queue()
     state = {"count": 0, "busy": False}
@@ -336,6 +573,9 @@ def run_gui():
             remember_list(selected_list())
         except Exception as e:
             info_lbl.configure(text="Problem reading this list: %s" % e)
+        refresh_secure = getattr(open_secure_window, "refresh", None)
+        if refresh_secure:
+            refresh_secure()
     list_box.bind("<<ComboboxSelected>>", show_list_info)
     show_list_info()
 
@@ -372,6 +612,13 @@ def run_gui():
         text="Listen-only radio (blocks transmitting on every channel and "
              "frequency)")
     listen_box.pack(anchor="w", padx=12, pady=(8, 0))
+
+    secure_row = ttk.Frame(root, padding=(12, 8, 12, 0))
+    secure_row.pack(fill="x")
+    ttk.Button(secure_row, text="Go Secure",
+               command=lambda: open_secure_window(
+                   root, port_var, selected_list, state)
+               ).pack(side="left", ipadx=8, ipady=4)
 
     def btn_text():
         return ("PROGRAM LISTEN-ONLY" if listen_var.get()
@@ -416,6 +663,8 @@ def run_gui():
 
     def start(_evt=None):
         if state["busy"]:
+            status_lbl.configure(text="Already programming a radio.",
+                                 fg="#c62828")
             return
         state["busy"] = True
         btn.configure(state="disabled", bg="#757575", text="WORKING...")
@@ -442,9 +691,7 @@ def run_gui():
             elif kind == "progress":
                 bar["value"] = val
             elif kind == "ok":
-                state["count"] += 1
-                count_lbl.configure(text="Radios programmed this session: %d"
-                                    % state["count"])
+                state["bump_count"]()
                 status_lbl.configure(text="Success! Unplug it, plug in the "
                                      "next radio, and press the button.",
                                      fg="#2e7d32")
@@ -456,6 +703,12 @@ def run_gui():
                 finish()
         root.after(100, pump)
 
+    def bump_count():
+        state["count"] += 1
+        count_lbl.configure(text="Radios programmed this session: %d"
+                            % state["count"])
+
+    state["bump_count"] = bump_count
     btn.configure(command=start)
     listen_var.trace_add("write", lambda *_: None if state["busy"] else
                          btn.configure(bg=btn_color(), text=btn_text()))
@@ -491,6 +744,35 @@ def selftest(list_path, listen_only=False):
     print("Self-test OK")
 
 
+def go_secure_cli(list_path, seed, listen_only, port, program):
+    seed = (seed or "").strip() or go_secure.new_seed()
+    try:
+        plan = go_secure.build_plan(seed, list_path)
+    except Exception as e:
+        print("FAILED:", e)
+        sys.exit(1)
+    print(go_secure.describe(plan))
+    print()
+    try:
+        csv_path, files = go_secure.export(plan)
+    except Exception as e:
+        print("FAILED:", e)
+        sys.exit(1)
+    print("Wrote", csv_path)
+    for path in files:
+        print("Wrote", path)
+    if not program:
+        return
+    try:
+        program_one(port or find_ports()[0], print,
+                    lambda f: print("\r  %3d%%" % (f * 100), end="",
+                                    flush=True),
+                    csv_path, listen_only=listen_only)
+    except Exception as e:
+        print("\nFAILED:", friendly(e))
+        sys.exit(1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawTextHelpFormatter)
@@ -501,10 +783,19 @@ def main():
                    help="channel list CSV (default: last one used)")
     p.add_argument("--listen-only", action="store_true",
                    help="block transmitting on every channel and frequency")
+    p.add_argument("--go-secure", action="store_true",
+                   help="build a Go Secure plan from --seed and the repeater\n"
+                        "channels in the selected list. Add --cli to program\n"
+                        "a radio with it.")
+    p.add_argument("--seed", default=None,
+                   help="Go Secure seed. The same seed and repeater list\n"
+                        "always build the same channels.")
     a = p.parse_args()
     list_path = a.list or default_list()
     if a.selftest:
         selftest(list_path, a.listen_only)
+    elif a.go_secure:
+        go_secure_cli(list_path, a.seed, a.listen_only, a.port, program=a.cli)
     elif a.cli:
         try:
             program_one(a.port or find_ports()[0], print,
